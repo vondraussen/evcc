@@ -1386,9 +1386,8 @@ func (site *Site) update(lp updater) {
 	site.updateCircuits()
 	site.applyHemsLimits()
 
-	state, err := site.updateMeters()
-	if err != nil {
-		site.log.ERROR.Println(err)
+	if meterErr != nil {
+		site.log.ERROR.Println(meterErr)
 	} else {
 		if sponsor.IsAuthorized() && optimizerEnabled() {
 			site.reapplySuggestions(time.Now())
@@ -1422,7 +1421,7 @@ func (site *Site) update(lp updater) {
 		lp = nil
 	}
 
-	if err == nil {
+	if meterErr == nil {
 		site.updatePower(lp, state, totalChargePower, consumption, feedin)
 	}
 
