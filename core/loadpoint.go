@@ -63,6 +63,7 @@ const (
 	chargerSwitchDuration = 60 * time.Second // allow out of sync during this timespan
 	phaseSwitchDuration   = 60 * time.Second // allow out of sync and do not measure phases during this timespan
 	welcomeChargeDuration = 60 * time.Second // keep charging enabled after connect for vehicles requiring it
+	socPendingTimeout     = 2 * time.Minute  // hold the optimizer at most this long for the first SoC read
 
 	phaseScaleUpBuffer = 1.1 // min current headroom required before load management allows scaling up again
 
@@ -676,7 +677,7 @@ func (lp *Loadpoint) evVehicleConnectHandler() {
 	lp.triggerOptimizer()
 }
 
-// evVehicleDisconnectHandler sends external start event
+// evVehicleDisconnectHandler clears the vehicle session on disconnect
 func (lp *Loadpoint) evVehicleDisconnectHandler() {
 	lp.log.INFO.Println("car disconnected")
 
@@ -740,6 +741,11 @@ func (lp *Loadpoint) evVehicleDisconnectHandler() {
 	// boost
 	if err := lp.SetBatteryBoost(false); err != nil {
 		lp.log.ERROR.Printf("battery boost: %v", err)
+	}
+
+	// unplugging from status B skips evChargeStopHandler
+	if !lp.pvTimer.Equal(elapsed) {
+		lp.resetPVTimer()
 	}
 
 	// reset session
@@ -1674,7 +1680,7 @@ func (lp *Loadpoint) minCharging() error {
 
 // pvScalePhases switches phases if necessary and returns number of phases switched to.
 // mayDisable indicates that insufficient surplus can stop charging via the pv disable timer.
-func (lp *Loadpoint) pvScalePhases(sitePower, minCurrent, maxCurrent float64, mayDisable bool) int {
+func (lp *Loadpoint) pvScalePhases(sitePower, batteryPower, minCurrent, maxCurrent float64, mayDisable bool) int {
 	phases := lp.GetPhases()
 
 	// observed phase state inconsistency
@@ -1712,10 +1718,16 @@ func (lp *Loadpoint) pvScalePhases(sitePower, minCurrent, maxCurrent float64, ma
 		// disables once the phase timer elapses. Without a disable to wait
 		// for, scaling down is the only way to reduce power (#33208).
 		// Climater keep-alive suppresses the disable timer, checked last to avoid vehicle polling.
-		useful := !mayDisable || grid.PowerToCurrent(availablePower, 1) >= minCurrent || lp.vehicleClimateActive()
+		min1pPower := grid.CurrentToPower(minCurrent, 1) - lp.pvDisableThreshold(minCurrent, batteryPower, 1)
+		// floor the draw at min power when charging like projectPhaseSwitch, so this agrees with the disable check in pvMaxCurrent
+		projectedAvailable := availablePower
+		if lp.charging() {
+			projectedAvailable = max(lp.chargePower, grid.CurrentToPower(minCurrent, activePhases)) - sitePower
+		}
+		useful := !mayDisable || projectedAvailable >= min1pPower || lp.vehicleClimateActive()
 		disable = insufficient && !useful
 		if disable {
-			lp.log.DEBUG.Printf("available power %.0fW < %.0fW min 1p threshold, disabling instead of scaling down", availablePower, grid.CurrentToPower(minCurrent, 1))
+			lp.log.DEBUG.Printf("available power %.0fW < %.0fW min 1p threshold, disabling instead of scaling down", projectedAvailable, min1pPower)
 		}
 
 		// scaling down also frees load management headroom for min power on activePhases
@@ -1994,7 +2006,7 @@ func (lp *Loadpoint) pvMaxCurrent(sitePower, batteryPower float64, batteryBuffer
 	// switch phases up/down
 	var scaledTo int
 	if lp.hasPhaseSwitching() && lp.phaseSwitchCompleted() {
-		scaledTo = lp.pvScalePhases(sitePower, minCurrent, maxCurrent, mayDisable)
+		scaledTo = lp.pvScalePhases(sitePower, batteryPower, minCurrent, maxCurrent, mayDisable)
 	}
 
 	// a disabled charger decides its start on the phases it switches to when enabled
