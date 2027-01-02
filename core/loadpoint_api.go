@@ -986,7 +986,7 @@ func (lp *Loadpoint) setRemainingEnergy(chargeRemainingEnergy float64) {
 	}
 }
 
-// GetVehicle gets the active vehicle
+// GetVehicle gets the active vehicle. Guarded by vmu, safe to call while holding lp.mu.
 func (lp *Loadpoint) GetVehicle() api.Vehicle {
 	lp.vmu.RLock()
 	defer lp.vmu.RUnlock()
@@ -1005,12 +1005,20 @@ func (lp *Loadpoint) SetVehicle(vehicle api.Vehicle) {
 	lp.stopVehicleDetection()
 }
 
-// GetSoc returns the estimated vehicle soc in %
+// GetSoc returns the estimated vehicle soc in %. Guarded by vmu, safe to call while holding lp.mu.
 func (lp *Loadpoint) GetSoc() float64 {
 	lp.vmu.RLock()
 	defer lp.vmu.RUnlock()
 
 	return lp.vehicleSoc
+}
+
+// setSoc sets the vehicle soc in %. Guarded by vmu, safe to call while holding lp.mu.
+func (lp *Loadpoint) setSoc(soc float64) {
+	lp.vmu.Lock()
+	defer lp.vmu.Unlock()
+
+	lp.vehicleSoc = soc
 }
 
 // StartVehicleDetection allows triggering vehicle detection for debugging purposes
